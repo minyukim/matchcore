@@ -272,6 +272,8 @@ impl OrderBook {
 
             if self.is_side_empty(order.side().opposite()) {
                 if order.is_immediate() {
+                    self.pegged.orders.remove(&id);
+
                     outcome.set_cancel_reason(CancelReason::InsufficientLiquidity {
                         requested: order.quantity(),
                         available: Quantity(0),
@@ -294,6 +296,8 @@ impl OrderBook {
                 let executable_quantity =
                     self.max_executable_quantity_unchecked(order.side(), order.quantity());
                 if executable_quantity < order.quantity() {
+                    self.pegged.orders.remove(&id);
+
                     outcome.set_cancel_reason(CancelReason::InsufficientLiquidity {
                         requested: order.quantity(),
                         available: executable_quantity,
@@ -308,10 +312,14 @@ impl OrderBook {
 
             let remaining_quantity = order.quantity() - executed_quantity;
             if remaining_quantity.is_zero() {
+                self.pegged.orders.remove(&id);
+
                 return Ok(outcome);
             }
 
             if order.time_in_force() == TimeInForce::Ioc {
+                self.pegged.orders.remove(&id);
+
                 outcome.set_cancel_reason(CancelReason::InsufficientLiquidity {
                     requested: order.quantity(),
                     available: executed_quantity,
@@ -1298,6 +1306,169 @@ mod tests_amend_pegged_order {
                 QueueEntry::new(SequenceNumber(2), OrderId(0))
             ]
         );
+    }
+
+    /// Seed a resting buy limit order of 10 units at 100 with ID 0
+    fn seed_bid(book: &mut OrderBook) {
+        book.add_limit_order(
+            SequenceNumber(0),
+            OrderId(0),
+            LimitOrder::new(
+                Price(100),
+                QuantityPolicy::Standard {
+                    quantity: Quantity(10),
+                },
+                OrderFlags::new(Side::Buy, false, TimeInForce::Gtc),
+            ),
+        );
+    }
+
+    /// Seed a resting primary pegged sell order with ID 1
+    fn seed_primary_pegged_ask(book: &mut OrderBook, quantity: Quantity) {
+        book.add_pegged_order(
+            SequenceNumber(1),
+            OrderId(1),
+            PeggedOrder::new(
+                PegReference::Primary,
+                quantity,
+                OrderFlags::new(Side::Sell, false, TimeInForce::Gtc),
+            ),
+        );
+    }
+
+    /// Assert that the pegged order with ID 1 left nothing behind in the book
+    fn assert_pegged_ask_removed(book: &mut OrderBook) {
+        assert!(!book.pegged.orders.contains_key(&OrderId(1)));
+        for level in &book.pegged.ask_levels {
+            assert_eq!(level.quantity(), Quantity(0));
+            assert_eq!(level.order_count(), 0);
+        }
+
+        // Any later command on the order must be rejected.
+        let outcome = book.execute_cancel(
+            SequenceNumber(3),
+            &CancelCmd {
+                order_id: OrderId(1),
+                order_kind: OrderKind::Pegged,
+            },
+        );
+        match outcome {
+            CommandOutcome::Rejected(CommandFailure::OrderNotFound) => {}
+            other => panic!("expected order not found, got: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn peg_reference_change_to_market_removes_filled_order() {
+        let mut book = OrderBook::new("TEST");
+        seed_bid(&mut book);
+        seed_primary_pegged_ask(&mut book, Quantity(10));
+
+        let effects = unwrap_amend_effects(amend(
+            &mut book,
+            2,
+            0,
+            OrderId(1),
+            PeggedOrderPatch::new().with_peg_reference(PegReference::Market),
+        ));
+
+        let amended = effects.target_order();
+        assert_eq!(
+            amended.match_result().unwrap().trades(),
+            &[Trade::new(OrderId(0), Price(100), Quantity(10))]
+        );
+        assert!(amended.cancel_reason().is_none());
+        assert_pegged_ask_removed(&mut book);
+    }
+
+    #[test]
+    fn peg_reference_change_to_market_removes_ioc_order_after_partial_match() {
+        let mut book = OrderBook::new("TEST");
+        seed_bid(&mut book);
+        seed_primary_pegged_ask(&mut book, Quantity(15));
+
+        let effects = unwrap_amend_effects(amend(
+            &mut book,
+            2,
+            0,
+            OrderId(1),
+            PeggedOrderPatch::new()
+                .with_peg_reference(PegReference::Market)
+                .with_time_in_force(TimeInForce::Ioc),
+        ));
+
+        let amended = effects.target_order();
+        assert_eq!(
+            amended.match_result().unwrap().trades(),
+            &[Trade::new(OrderId(0), Price(100), Quantity(10))]
+        );
+        assert_eq!(
+            amended.cancel_reason(),
+            Some(&CancelReason::InsufficientLiquidity {
+                requested: Quantity(15),
+                available: Quantity(10)
+            })
+        );
+        assert_pegged_ask_removed(&mut book);
+    }
+
+    #[test]
+    fn peg_reference_change_to_market_removes_fok_order_on_insufficient_liquidity() {
+        let mut book = OrderBook::new("TEST");
+        seed_bid(&mut book);
+        seed_primary_pegged_ask(&mut book, Quantity(15));
+
+        let effects = unwrap_amend_effects(amend(
+            &mut book,
+            2,
+            0,
+            OrderId(1),
+            PeggedOrderPatch::new()
+                .with_peg_reference(PegReference::Market)
+                .with_time_in_force(TimeInForce::Fok),
+        ));
+
+        let amended = effects.target_order();
+        assert!(amended.match_result().is_none());
+        assert_eq!(
+            amended.cancel_reason(),
+            Some(&CancelReason::InsufficientLiquidity {
+                requested: Quantity(15),
+                available: Quantity(10)
+            })
+        );
+        // The FOK order must not consume any liquidity.
+        assert_eq!(book.best_bid_price(), Some(Price(100)));
+        assert_pegged_ask_removed(&mut book);
+    }
+
+    #[test]
+    fn peg_reference_change_to_market_removes_immediate_order_on_empty_opposite_side() {
+        for time_in_force in [TimeInForce::Ioc, TimeInForce::Fok] {
+            let mut book = OrderBook::new("TEST");
+            seed_primary_pegged_ask(&mut book, Quantity(10));
+
+            let effects = unwrap_amend_effects(amend(
+                &mut book,
+                2,
+                0,
+                OrderId(1),
+                PeggedOrderPatch::new()
+                    .with_peg_reference(PegReference::Market)
+                    .with_time_in_force(time_in_force),
+            ));
+
+            let amended = effects.target_order();
+            assert!(amended.match_result().is_none());
+            assert_eq!(
+                amended.cancel_reason(),
+                Some(&CancelReason::InsufficientLiquidity {
+                    requested: Quantity(10),
+                    available: Quantity(0)
+                })
+            );
+            assert_pegged_ask_removed(&mut book);
+        }
     }
 }
 
