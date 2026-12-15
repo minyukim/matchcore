@@ -140,8 +140,12 @@ impl OrderBook {
                 }
             }
 
-            let result =
-                self.match_order(sequence_number, order.side(), None, order.total_quantity());
+            let result = self.match_order(
+                sequence_number,
+                order.side(),
+                Some(order.price()),
+                order.total_quantity(),
+            );
             let executed_quantity = result.executed_quantity();
             outcome.set_match_result(result);
 
@@ -808,6 +812,146 @@ mod tests_amend_limit_order {
                 QueueEntry::new(SequenceNumber(2), OrderId(0))
             ]
         );
+    }
+
+    fn limit_order(side: Side, price: u64, quantity: u64, tif: TimeInForce) -> LimitOrder {
+        LimitOrder::new(
+            Price(price),
+            QuantityPolicy::Standard {
+                quantity: Quantity(quantity),
+            },
+            OrderFlags::new(side, false, tif),
+        )
+    }
+
+    /// Seed one resting GTC order of 10 units per price, with IDs starting from 0
+    fn seed_levels(book: &mut OrderBook, side: Side, prices: &[u64]) {
+        for (i, price) in prices.iter().enumerate() {
+            book.add_limit_order(
+                SequenceNumber(i as u64),
+                OrderId(i as u64),
+                limit_order(side, *price, 10, TimeInForce::Gtc),
+            );
+        }
+    }
+
+    #[test]
+    fn price_change_does_not_match_buy_order_above_limit_price() {
+        let mut book = OrderBook::new("TEST");
+        seed_levels(&mut book, Side::Sell, &[100, 101, 105]);
+        book.add_limit_order(
+            SequenceNumber(3),
+            OrderId(3),
+            limit_order(Side::Buy, 90, 25, TimeInForce::Gtc),
+        );
+
+        let effects = unwrap_amend_effects(amend(
+            &mut book,
+            4,
+            0,
+            OrderId(3),
+            LimitOrderPatch::new().with_price(Price(101)),
+        ));
+
+        // Every level up to the new limit price is matched, but nothing beyond it.
+        let amended = effects.target_order();
+        assert_eq!(
+            amended.match_result().unwrap().trades(),
+            &[
+                Trade::new(OrderId(0), Price(100), Quantity(10)),
+                Trade::new(OrderId(1), Price(101), Quantity(10)),
+            ]
+        );
+        assert!(amended.cancel_reason().is_none());
+
+        // The remaining quantity rests at the new limit price.
+        let resting = book.limit.orders.get(&OrderId(3)).unwrap();
+        assert_eq!(resting.price(), Price(101));
+        assert_eq!(resting.total_quantity(), Quantity(5));
+        assert_eq!(book.best_bid_price(), Some(Price(101)));
+
+        // The level beyond the limit price is untouched.
+        assert_eq!(book.best_ask_price(), Some(Price(105)));
+        let untouched = book.limit.orders.get(&OrderId(2)).unwrap();
+        assert_eq!(untouched.total_quantity(), Quantity(10));
+    }
+
+    #[test]
+    fn price_change_does_not_match_sell_order_below_limit_price() {
+        let mut book = OrderBook::new("TEST");
+        seed_levels(&mut book, Side::Buy, &[100, 99, 95]);
+        book.add_limit_order(
+            SequenceNumber(3),
+            OrderId(3),
+            limit_order(Side::Sell, 110, 25, TimeInForce::Gtc),
+        );
+
+        let effects = unwrap_amend_effects(amend(
+            &mut book,
+            4,
+            0,
+            OrderId(3),
+            LimitOrderPatch::new().with_price(Price(99)),
+        ));
+
+        // Every level down to the new limit price is matched, but nothing beyond it.
+        let amended = effects.target_order();
+        assert_eq!(
+            amended.match_result().unwrap().trades(),
+            &[
+                Trade::new(OrderId(0), Price(100), Quantity(10)),
+                Trade::new(OrderId(1), Price(99), Quantity(10)),
+            ]
+        );
+        assert!(amended.cancel_reason().is_none());
+
+        // The remaining quantity rests at the new limit price.
+        let resting = book.limit.orders.get(&OrderId(3)).unwrap();
+        assert_eq!(resting.price(), Price(99));
+        assert_eq!(resting.total_quantity(), Quantity(5));
+        assert_eq!(book.best_ask_price(), Some(Price(99)));
+
+        // The level beyond the limit price is untouched.
+        assert_eq!(book.best_bid_price(), Some(Price(95)));
+        let untouched = book.limit.orders.get(&OrderId(2)).unwrap();
+        assert_eq!(untouched.total_quantity(), Quantity(10));
+    }
+
+    #[test]
+    fn price_change_to_ioc_cancels_remaining_at_limit_price() {
+        let mut book = OrderBook::new("TEST");
+        seed_levels(&mut book, Side::Sell, &[100, 105]);
+        book.add_limit_order(
+            SequenceNumber(2),
+            OrderId(2),
+            limit_order(Side::Buy, 90, 15, TimeInForce::Gtc),
+        );
+
+        let effects = unwrap_amend_effects(amend(
+            &mut book,
+            3,
+            0,
+            OrderId(2),
+            LimitOrderPatch::new()
+                .with_price(Price(100))
+                .with_time_in_force(TimeInForce::Ioc),
+        ));
+
+        let amended = effects.target_order();
+        assert_eq!(
+            amended.match_result().unwrap().trades(),
+            &[Trade::new(OrderId(0), Price(100), Quantity(10))]
+        );
+        assert_eq!(
+            amended.cancel_reason(),
+            Some(&CancelReason::InsufficientLiquidity {
+                requested: Quantity(15),
+                available: Quantity(10)
+            })
+        );
+        assert!(!book.limit.orders.contains_key(&OrderId(2)));
+        assert_eq!(book.best_bid_price(), None);
+        assert_eq!(book.best_ask_price(), Some(Price(105)));
     }
 }
 
